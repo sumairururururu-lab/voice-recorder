@@ -1631,9 +1631,14 @@ function startDrawLoop() {
   const styles = getComputedStyle(els.root);
   const color = styles.getPropertyValue('--danger').trim() || '#dc2626';
 
-  const draw = () => {
+  let lastDraw = 0;
+  const draw = (ts) => {
     state.rafId = requestAnimationFrame(draw);
     if (!ctx2d) return;
+    // 録音中は描画を1秒20回までにして、スマホの負担を軽くする（音の穴を防ぐ）
+    const now = (typeof ts === 'number') ? ts : Date.now();
+    if (now - lastDraw < 50) return;
+    lastDraw = now;
     const w = els.waveCanvas.width;
     const h = els.waveCanvas.height;
     ctx2d.clearRect(0, 0, w, h);
@@ -1917,7 +1922,8 @@ async function startRecording() {
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
   let ctx = null;
   try {
-    ctx = new AudioCtx();
+    // 'playback' = 音の通り道に余裕を持たせて、音の穴（ブツブツ）を出にくくする
+    try { ctx = new AudioCtx({ latencyHint: 'playback' }); } catch (e0) { ctx = new AudioCtx(); }
     if (ctx.state === 'suspended') await ctx.resume();
   } catch (err) {
     stream.getTracks().forEach((t) => t.stop());
@@ -2218,51 +2224,68 @@ function decimateTo16k(channels, srcRate) {
 }
 
 /**
- * 録音の途中に「完全な0」が連続している所（サンプルが来なかった穴）を詰める。
- * そのままだと音が一瞬消えて「ブツ」と切れるので、5msのクロスフェードでつなぐ。
+ * 録音の途中に「完全な0」が連続している所（サンプルが来なかった穴）を埋める。
+ * 前は穴を切り取ってつないでいたが、それだと時間がずれて「ブツッ」と鳴っていた。
+ * 今は穴の前後の波形（1周期ぶん）をくり返して、前→後ろへなめらかに移るように埋める。
+ * 長さは変わらない（伴奏との比較もずれない）。
  */
+function hqPeriod(ch, from, to, rate) {
+  // from..to の区間で、声の1周期（サンプル数）を自己相関で探す
+  const lo = Math.max(8, Math.round(rate / 1000)), hi = Math.round(rate / 70);
+  const n = to - from;
+  if (n < hi * 2) return Math.max(lo, Math.min(hi, Math.round(rate / 200)));
+  let best = lo, bestV = -1;
+  for (let L = lo; L <= hi; L++) {
+    let s = 0, e1 = 0, e2 = 0;
+    for (let k = from + L; k < to; k += 2) { const x = ch[k], y = ch[k - L]; s += x * y; e1 += x * x; e2 += y * y; }
+    const v = s / Math.sqrt(e1 * e2 + 1e-12);
+    if (v > bestV) { bestV = v; best = L; }
+  }
+  return best;
+}
 function repairZeroGaps(channels, rate) {
-  const minGap = Math.max(24, Math.round(rate * 0.004));
-  const xf = Math.max(8, Math.round(rate * 0.005));
+  const minGap = Math.max(16, Math.round(rate * 0.0013));   // 約1.3ms以上の「完全な0」
+  const ctxLen = Math.round(rate * 0.03);                   // 周期を探す範囲 30ms
+  const maxFill = Math.round(rate * 0.06);                  // 60msまでは波形で埋める
+  const edge = Math.round(rate * 0.01);
   const out = [];
-  let fixed = 0;
-  for (const ch of channels) {
-    const gaps = [];
+  let fixed = 0, total = 0, maxLen = 0;
+  for (const ch0 of channels) {
+    let ch = ch0, copied = false;
     let i = 0;
     while (i < ch.length) {
       if (ch[i] !== 0) { i++; continue; }
       let j = i;
       while (j < ch.length && ch[j] === 0) j++;
-      if (j - i >= minGap && i > xf && j + xf < ch.length) {
+      const L = j - i;
+      if (L >= minGap && i > ctxLen && j + ctxLen < ch.length) {
         let a = 0, b = 0;
-        for (let k = i - xf; k < i; k++) a += Math.abs(ch[k]);
-        for (let k = j; k < j + xf; k++) b += Math.abs(ch[k]);
-        if (a > xf * 0.00002 && b > xf * 0.00002) gaps.push([i, j]);
+        for (let k = i - 64; k < i; k++) a += Math.abs(ch[k]);
+        for (let k = j; k < j + 64; k++) b += Math.abs(ch[k]);
+        // 前後がほぼ無音（端末の無音処理）のときはさわらない
+        if (a / 64 > 0.0005 || b / 64 > 0.0005) {
+          if (!copied) { ch = Float32Array.from(ch0); copied = true; }
+          const P1 = hqPeriod(ch, i - ctxLen, i, rate);
+          const P2 = hqPeriod(ch, j, j + ctxLen, rate);
+          for (let k = 0; k < L; k++) {
+            const f = ch[i - P1 + (k % P1)];                              // 前の1周期をくり返す
+            const g = ch[j + (((k - L) % P2) + P2) % P2];                 // 後ろの1周期を前へのばす
+            const t = (k + 1) / (L + 1);
+            let v = f * (1 - t) + g * t;
+            if (L > maxFill) {                                            // 長い穴は真ん中を静かに
+              const d = Math.min(k, L - 1 - k);
+              v *= Math.max(0, 1 - d / edge);
+            }
+            ch[i + k] = v;
+          }
+          fixed++; total += L; if (L > maxLen) maxLen = L;
+        }
       }
       i = j;
     }
-    if (!gaps.length) { out.push(ch); continue; }
-    fixed += gaps.length;
-    let nLen = ch.length;
-    for (const g of gaps) nLen -= (g[1] - g[0]) + xf;
-    const nch = new Float32Array(Math.max(1, nLen));
-    let w = 0, prev = 0;
-    for (const g of gaps) {
-      const gs = g[0], ge = g[1];
-      const headLen = (gs - xf) - prev;
-      if (headLen > 0) { nch.set(ch.subarray(prev, gs - xf), w); w += headLen; }
-      for (let k = 0; k < xf; k++) {
-        const t = (k + 1) / (xf + 1);
-        nch[w + k] = ch[gs - xf + k] * (1 - t) + ch[ge + k] * t;
-      }
-      w += xf;
-      prev = ge + xf;
-    }
-    const rest = ch.length - prev;
-    if (rest > 0) { nch.set(ch.subarray(prev), w); w += rest; }
-    out.push(nch.subarray(0, w));
+    out.push(ch);
   }
-  return { channels: out, fixed: fixed };
+  return { channels: out, fixed: fixed, totalMs: Math.round(total / rate * 1000), maxMs: Math.round(maxLen / rate * 1000) };
 }
 
 async function finalizeWav() {
@@ -2270,10 +2293,11 @@ async function finalizeWav() {
   state.wavChunks = []; state.rescueChunks = []; state.rescueSamples = 0;
   let channels = concatWavChunks(chunks);
   // サンプルが来なかった「穴」を詰める（音が一瞬消える／ブツと切れるのを防ぐ）
-  let gapFixed = 0;
+  let gapFixed = 0, gapMs = 0, gapMax = 0;
+  try { setHint('録音をチェックしています…'); } catch (e) { /* 無視 */ }
   try {
     const rep = repairZeroGaps(channels, state.wavSampleRate);
-    channels = rep.channels; gapFixed = rep.fixed;
+    channels = rep.channels; gapFixed = rep.fixed; gapMs = rep.totalMs || 0; gapMax = rep.maxMs || 0;
   } catch (err) { /* 失敗しても録音は続行 */ }
   state.gapFixed = gapFixed;
   const measured = elapsedMs() / 1000;
@@ -2314,7 +2338,7 @@ async function finalizeWav() {
   saveRecording(blob, duration, { mime: 'audio/wav', ext: 'wav', label: 'WAV' });
   if (gapFixed > 0) {
     setTimeout(function () {
-      showBanner('録音の途中にあった音の穴（' + gapFixed + 'か所）をふさぎました。', 'info');
+      showBanner('録音の途中にあった音の穴（' + gapFixed + 'か所・合計' + gapMs + 'ms・最大' + gapMax + 'ms）を前後の音でなめらかに埋めました。', 'info');
     }, 400);
   }
 }
