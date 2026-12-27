@@ -1922,8 +1922,7 @@ async function startRecording() {
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
   let ctx = null;
   try {
-    // 'playback' = 音の通り道に余裕を持たせて、音の穴（ブツブツ）を出にくくする
-    try { ctx = new AudioCtx({ latencyHint: 'playback' }); } catch (e0) { ctx = new AudioCtx(); }
+    ctx = new AudioCtx();
     if (ctx.state === 'suspended') await ctx.resume();
   } catch (err) {
     stream.getTracks().forEach((t) => t.stop());
